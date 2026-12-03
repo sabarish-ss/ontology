@@ -1,0 +1,13 @@
+# Environment & secrets
+.env
+.env.*
+*.env
+
+# Local temp artifacts
+*.db
+*.sqlite
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+venv/

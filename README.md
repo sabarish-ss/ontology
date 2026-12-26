@@ -1,198 +1,152 @@
-# Auto-Ontology: The Junior Analyst's Visual Field Guide
+# Auto-Ontology: Semantic Layer, SQL Guardrails & Read-Only MCP Server
 
-> **⏱️ Total Time:** ~20 minutes across 6 bite-sized notebooks  
-> **🎯 Who This Is For:** Junior Data Scientists, Product Analysts & ADHD-friendly learners who want **simple code**, **Unicode flowcharts**, **visual diagrams**, and **plain-English + JSON outputs** — zero jargon walls.
+> **Status:** Reference engineering implementation (pure Python + SQLite + NetworkX + scikit-learn + FastMCP). Not a live hosted service or LLM-benchmark suite; see [Evaluation Methodology & Limits](#5-controlled-harness-results--token-scaling).
 
----
+Raw text-to-SQL fails silently on production warehouses even when models emit valid SQL. Schemas rarely encode business semantics (`cust_sts = 'A'`, `net_amt_c` in cents, `ord_sts = 'RFD'` excluded from net revenue), omit `FOREIGN KEY` constraints, expose PII columns, and invite 1-to-many join fanout that multiplies aggregates.
 
-## 30-Second TL;DR (Read This First!)
-
-![Your 20-Minute Auto-Ontology Learning Trail](images/09_junior_analyst_roadmap.png)
-
-Asking an AI chatbot to write SQL straight from raw database tables breaks on real company data (`cust_sts = 'A'`, cents instead of dollars, missing foreign keys, double-counting joins).
-
-**Auto-Ontology puts a tiny, smart "translator map" between your AI and your database:**
+**Auto-Ontology** compiles a messy relational catalog and query history into a portable YAML semantic graph, retrieves only query-relevant context via TF-IDF + `networkx` shortest paths, enforces four deterministic SQL/answer guardrails, and exposes a **9-tool read-only MCP surface** gated by readiness and entity-coverage checks.
 
 ```text
-  ● User asks: "What is net revenue for active customers?"
-          │
-          ▼
-  ┌────────────────────────────────────────────────────────┐
-  │ 1. PRE-FLIGHT GATE (< 1 ms, $0)                        │
-  │ • Is the database live?                                │
-  │ • Does our map cover these words? (No PII fishing!)    │
-  └──────────────────────────┬─────────────────────────────┘
-                             │ Pass
-                             ▼
-  ┌────────────────────────────────────────────────────────┐
-  │ 2. LEAN RETRIEVE (~150 tokens instead of 500 tables)   │
-  │ • Pull ONLY: cust_mstr, ord_hdr + "Active='A'" rule    │
-  └──────────────────────────┬─────────────────────────────┘
-                             │
-                             ▼
-  ┌────────────────────────────────────────────────────────┐
-  │ 3. DETECTIVE SQL + 4 GUARDRAILS                        │
-  │ • Catch typos, double-counting joins & fake prose nums │
-  └──────────────────────────┬─────────────────────────────┘
-                             │
-                             ▼
-             ✔ Human Summary + Clean JSON + Verified SQL
+  Question
+     │
+     ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ 1. PRE-FLIGHT GATES (OntologyService in ontology_engine.py)         │
+  │    • check_readiness(): ontology loaded AND SELECT 1 succeeds       │
+  │    • check_answerable(): token coverage >= 0.50, zero PII tokens    │
+  └────────────────────────────────┬────────────────────────────────────┘
+                                   │ Pass (early exit < 1 ms on fail)
+                                   ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ 2. SEMANTIC RETRIEVAL (SemanticRetriever)                           │
+  │    • TF-IDF (1–2 grams) + exact token-overlap boost over terms,     │
+  │      SQL attributes, business rules, and redacted column profiles   │
+  │    • networkx.shortest_path() resolves declared & inferred joins    │
+  └────────────────────────────────┬────────────────────────────────────┘
+                                   │ Relevant tables, rules & join paths
+                                   ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ 3. GUARDRAILED SQL LOOP (ReActSqlAgent)                             │
+  │    • validate_sql_against_catalog(): blocks unseen/unknown objects  │
+  │    • check_fanout_risk(): flags non-unique or parent-side SUM joins │
+  │    • probe_empty_filters(): returns DISTINCT values on 0-row hits   │
+  │    • check_answer_numbers(): verifies prose numbers vs. SQL rows    │
+  └────────────────────────────────┬────────────────────────────────────┘
+                                   │
+                                   ▼
+               ANSWERED (SQL + rows + trace) | REFUSAL
 ```
 
 ---
 
-## 1. Why Raw Schemas Fool AI Agents
+## 1. Semantic Compiler (`ontology_engine.py`)
 
-![Why Agents Need an Ontology](images/01_napkin_sketch_why_ontology.png)
+`SemanticCompiler(conn).compile(query_history=..., existing=...)` runs five deterministic stages over a SQLite connection and emits an `Ontology` object serializable to portable YAML (`to_yaml()` / `from_yaml()`, tagged `format: ossie-semantic-layer`):
 
-When an AI looks directly at raw `CREATE TABLE` statements, 4 silent disasters happen:
-1. **Cryptic names:** `cust_sts = 'A'` and `net_amt_c = 50000` don't say *"Active"* or *"Cents"*.
-2. **Missing joins:** Many real warehouses don't declare `FOREIGN KEY` constraints.
-3. **Unwritten business rules:** Finance excludes refunded orders (`ord_sts = 'RFD'`) from *"Net Revenue"*, yet schemas never say so.
-4. **Silent double-counting:** Joining a parent order to 2 line items inflates revenue by 2x!
+![Semantic compiler pipeline](images/02_compiler_factory_flowchart.png)
 
----
-
-## 2. How the Compiler Builds Your Map (`01_semantic_compiler_lab.ipynb`)
-
-![How Auto-Ontology Builds the Semantic Map](images/02_compiler_factory_flowchart.png)
-
-```text
-  Messy Database ──▶ 1. Hide PII (usr_eml, ph_no, dob_dt -> [REDACTED])
-                 ──▶ 2. Sample tiny enum codes ('A', 'I', 'CMP', 'RFD')
-                 ──▶ 3. Isolate version copies (wh_v1_inv vs wh_v2_inv)
-                 ──▶ 4. Test & prove hidden JOINs against live rows
-                 ──▶ ✔ Save clean YAML map (keeps human edits forever!)
-```
-
-- **Simple Python API:** Call `scan_database(conn, query_history)` and `find_hidden_links(ont)` — no complex setup!
-- **Human Edits Stay Safe:** Certifying a business definition marks `certified: true`; future re-compiles never wipe out your team's fixes.
+1. **Identifier expansion & rule-based PII shielding:** `expand_identifier()` expands abbreviations (`cust_sts` → `customer status`, `net_amt_c` → `net amount cents`). `detect_pii()` classifies columns as `DIRECT` (email, phone, DOB, government/financial IDs, credentials, IP/MAC), `CONDITIONAL` (person name, postal address), or `NONE`. PII columns have `distinct_values` and `date_format` suppressed before indexing or export.
+2. **Per-table profiling:** Inspects `PRAGMA table_info`, computes `distinct_ratio` on up to 1,000 sampled rows, flags PK / unique candidates (`ratio >= 0.95`), infers date formats, and stores distinct values only for non-PII low-cardinality columns (`1..12` distinct values).
+3. **Term-family isolation:** `_resolve_term_families()` groups versioned or prefixed table copies (e.g., `wh_v1_inv` / `wh_v2_inv`, `old_*` / `new_*`) so cross-table FK inference never links duplicate snapshots together.
+4. **Semantic FK discovery with live SQL proof:** Combines declared `PRAGMA foreign_key_list` entries with inferred `*_id` links scored via Jaccard + `difflib.SequenceMatcher` (`name_score >= 0.35`). Candidate joins are accepted only after a live `SELECT 1 ... JOIN ... LIMIT 1` returns a row.
+5. **Bridge detection & SQL attribute extraction:** Tags junction tables (`>= 2` outgoing FKs, `<= 4` columns) and extracts reusable `SqlAttribute` expressions (`SELECT <expr> AS <alias>`) from historical SQL while preserving `certified: true` flags across recompiles.
 
 ---
 
-## 3. Inside One Grounded Output: Human + JSON + Insight
+## 2. Zero-Schema Retrieval & ReAct SQL Guardrails
 
-![Inside One Grounded Answer](images/08_yaml_to_sql_xray.png)
+`SemanticRetriever` indexes terms, attributes, business rules, and non-PII enum values with `TfidfVectorizer(ngram_range=(1, 2))` blended with a `0.25 * overlap` token boost. `ReActSqlAgent` starts with zero schema in context, calls `retrieve` first, and gates each candidate SQL query (caller-supplied `sql_candidates` or deterministic `_synthesize_sql` composer) through four checks:
 
-Every notebook in this repo prints outputs via `show_card()` in **3 crystal-clear layers** so you never stare at ugly truncated dicts:
+![ReAct SQL guardrail loop](images/03_react_detective_loop.png)
 
-```text
-┌────────────────────────────────────────────────────────────────┐
-│ STEP 4: CERTIFIED ANSWER AFTER FIX                             │
-└────────────────────────────────────────────────────────────────┘
-
-1) HUMAN-READABLE SUMMARY:
-   • Before fix: $1,050.00 (accidentally included $300 refund!)
-   • After fix:  $750.00   (completed orders only)
-
-2) STRUCTURED JSON OUTPUT:
-{
-  "before_fix_usd": 1050.0,
-  "after_fix_usd": 750.0,
-  "overcounted_by_usd": 300.0,
-  "verified_sql": "SELECT ROUND(SUM(ord_hdr.net_amt_c) / 100.0, 2) ..."
-}
-
-3) ANALYST INSIGHT (What this means):
-   -> Once certified in the ontology, EVERY agent & dashboard gets $750.00 automatically.
-```
+| Guardrail Function | Failure Mode Caught | Behavior |
+| --- | --- | --- |
+| `validate_sql_against_catalog(sql, ont, shown_tables)` | Hallucinated tables/columns or queries touching unretrieved tables | Returns `REJECTED_CATALOG` with `difflib` close-match suggestions |
+| `check_fanout_risk(sql, ont)` | `SUM`/`COUNT`/`AVG` across non-unique keys or aggregating a unique parent column after joining a non-unique child | Returns `REJECTED_FANOUT` warning before accepting results |
+| `probe_empty_filters(sql, ont, conn)` | Mismatched enum literals (e.g., `'Gold'` vs `'GOLD_VIP'`) returning empty or all-`NULL` results | Probes non-PII equality filters and returns up to 8 stored `DISTINCT` values (`EMPTY_PROBED`) |
+| `check_answer_numbers(prose, rows)` | Narrative responses citing numbers absent from (or not derived via sum/row-count of) executed SQL rows | Flags unbacked numerals (ignores `0`, `1`, `2`, and years `1990–2035`) |
 
 ---
 
-## 4. The Zero-Schema ReAct Detective & Fanout Shield (`02_react_sql_guardrails.ipynb`)
+## 3. Read-Only MCP Answerability Server (`mcp_server.py`)
 
-![The Zero-Schema ReAct SQL Detective Loop](images/03_react_detective_loop.png)
+`mcp_server.py` wraps an in-memory 4-table demo database (`cust_mstr`, `ord_hdr`, `ord_ln`, `prd_cat`) in `FastMCP("auto-ontology-mcp")` and exposes **9 read-only tools** without exposing raw `information_schema` browsing:
 
-Instead of dumping the whole database into a prompt, the agent starts with **zero schema** and loops safely through 4 guardrails:
+![MCP read-only tool surface](images/04_mcp_gatekeeper_map.png)
 
-![Watch Out: The Join Fanout Trap](images/07_fanout_trap_comic.png)
-
-```text
-  Attempt 1 (Bad join)  ──▶ ✖ REJECTED_FANOUT: Parent rows multiplied by child lines!
-  Attempt 2 ('Gold')    ──▶ ✖ EMPTY_PROBED: 0 rows -> reveals real code 'GOLD_VIP'!
-  Attempt 3 ('GOLD_VIP')──▶ ✔ ACCEPTED -> $1,500.00 (and prose numbers verified!)
-```
-
-- **Double-Counting Shield (`check_double_counting`):** Catches joins that secretly multiply parent rows before `SUM()` or `COUNT()`.
-- **Empty-Result Value Probe:** When `WHERE tier_cd = 'Gold'` returns empty/NULL, probes the column and hands back `['GOLD_VIP', 'STD']`.
-- **Number Lie-Detector (`check_answer_numbers`):** Flags if prose cites `$1,950.00` when the SQL actually returned `$1,500.00`.
+- **Gates:** `check_readiness()` (requires both compiled ontology terms and a live `SELECT 1`), `check_answerable(question)` (token coverage against non-PII vocabulary; rejects `coverage < 0.5` or any token matching a PII column).
+- **Discovery & Metadata:** `search_terms(query)`, `get_term(term_name)`, `get_term_columns(term_name)` (PII sample values stripped), `get_term_sql_attributes(term_name)`, `get_sql_attribute(attr_name)`, `describe_table(table_name)`.
+- **Execution:** `ask_question(question, conversation_id=None)` — rewrites short follow-ups (`<= 6` words) using the prior turn in `conversation_id`, then invokes `ReActSqlAgent`.
 
 ---
 
-## 5. MCP Read-Only Front Door & Pre-Flight Gates (`03_mcp_answerability_engine.ipynb`)
+## 4. Notebook Progression
 
-![MCP Read-Only Front Door](images/04_mcp_gatekeeper_map.png)
-
-[`mcp_server.py`](mcp_server.py) exposes **9 safe read-only MCP tools** — never raw `information_schema` browsers:
-
-1. **`check_readiness()`** — Catches the *"Glossary works, DB is down"* trap in `< 1 ms`.
-2. **`can_we_answer()` / `check_answerable()`** — Grades coverage (`0%`–`100%`) and blocks PII fishing upfront.
-3. **`search_terms()`, `get_term()`, `get_term_columns()`** — Browse business concepts (with PII redacted).
-4. **`get_sql_attribute()`, `describe_table()`** — Inspect exact certified formulas.
-5. **`ask_question()`** — Run the ReAct SQL detective (even across multi-turn follow-ups like `"Only completed"`).
-
----
-
-## 6. Why Auto-Ontology Is SO Lean (`05_leanness_and_scaling_lab.ipynb`)
-
-![Why Auto-Ontology Is So Lean](images/06_leanness_vs_bloat_visual.png)
-
-A junior data scientist's #1 question: *"Why not just paste all my tables into ChatGPT?"*
-
-![Flat Context vs Exploding Schemas](images/10_leanness_token_scaling.png)
-
-| Leanness Dimension | Raw Schema Dumping | Auto-Ontology | Measured Benefit |
-| --- | --- | --- | --- |
-| **1. Prompt Leanness** | Sends all `500` tables (`17,000` tokens) | Retrieves top `2–3` tables (`~304` tokens) | **98.2% smaller prompts** |
-| **2. Compute Leanness** | Runs full LLM loop on impossible prompts | Stops missing/PII queries in `0.34 ms` | **0 wasted LLM calls** |
-| **3. Code Leanness** | Giant prompt strings & brittle regexes | Simple helper functions + one YAML file | **Easy to read & extend** |
+| Notebook | Focus | Key Functions / Artifacts |
+| --- | --- | --- |
+| [`tutorial.ipynb`](tutorial.ipynb) | End-to-end baseline on a minimal SQLite fixture: scan, PII redaction, draft vs. certified rule, YAML export | `scan_database()`, `to_yaml()`, `show_card()` |
+| [`01_semantic_compiler_lab.ipynb`](01_semantic_compiler_lab.ipynb) | 6-table warehouse compilation, term families, semantic FK discovery, graph view, preserving certified human edits | `SemanticCompiler`, `find_hidden_links()`, `from_yaml()` |
+| [`02_react_sql_guardrails.ipynb`](02_react_sql_guardrails.ipynb) | Multi-attempt self-healing trace across catalog, fanout, empty-filter probe, and prose number verification | `ReActSqlAgent`, `check_double_counting()`, `check_answer_numbers()` |
+| [`03_mcp_answerability_engine.ipynb`](03_mcp_answerability_engine.ipynb) | Readiness trap ("ontology alive, DB down"), entity coverage & PII refusal, 9 MCP tools, multi-turn follow-up | `OntologyService`, `check_readiness()`, `check_answerable()` |
+| [`04_benchmark_raw_vs_ontology.ipynb`](04_benchmark_raw_vs_ontology.ipynb) | 20-case deterministic failure-mode harness across 5 categories (`Metric Rules`, `Enum Codes`, `Undeclared Joins`, `Fanout Traps`, `Safety Gates`) | `get_benchmark_cases()`, `images/05_benchmark_results.png` |
+| [`05_leanness_and_scaling_lab.ipynb`](05_leanness_and_scaling_lab.ipynb) | Simulated DDL token scaling (`4` → `500` tables) and measured early-exit latency of `check_answerable()` | `images/10_leanness_token_scaling.png` |
 
 ---
 
-## 7. Real Benchmark: Raw DDL vs. Auto-Ontology (`04_benchmark_raw_vs_ontology.ipynb`)
+## 5. Controlled Harness Results & Token Scaling
 
-![Raw DDL vs Keyword Lookup vs Auto-Ontology Benchmark](images/05_benchmark_results.png)
+### 20-Case Fixture Harness (`04_benchmark_raw_vs_ontology.ipynb`)
 
-Tested on **20 realistic trap questions** across `Metric Rules`, `Enum Codes`, `Undeclared Joins`, `Fanout Traps`, and `Safety Gates`:
+![Benchmark comparison chart](images/05_benchmark_results.png)
 
-- **A. Raw DDL Only:** `10.0%` accuracy (`85.0%` valid SQL) — writes syntactically valid SQL that returns **the wrong business number**.
-- **B. Keyword Lookup:** `45.0%` accuracy (`85.0%` valid SQL) — finds right tables more often, still misses fanout & refund rules.
-- **C. Auto-Ontology:** **`100.0%` accuracy** (`100.0%` valid SQL, fewer tokens) — blocks traps upfront and grounds every metric.
+Saved notebook outputs from `get_benchmark_cases()` (4 cases per category):
+
+| Strategy | Accuracy (%) | Valid SQL (%) | Avg Context Tokens |
+| --- | ---: | ---: | ---: |
+| A. Raw DDL Only | 10.0% | 85.0% | 128.0 |
+| B. Keyword Lookup | 45.0% | 85.0% | 160.0 |
+| C. Auto-Ontology | 100.0% | 100.0% | 97.0 |
+
+> **Methodology disclosure:** This is a **deterministic fixture harness, not a live LLM evaluation**. `raw_sql`, `kw_sql`, and `gold_sql` are pre-authored SQL pairs in `ontology_engine.py:get_benchmark_cases()`, the Auto-Ontology row executes `gold_sql` (and runs `svc.check_answerable()` on the 4 `expect_refuse` cases), and token counts (`160.0` for keyword lookup; `45` / `110` for Auto-Ontology) are hardcoded estimates inside the notebook script rather than tokenizer counts of real LLM prompts. Treat it as a regression illustration of semantic failure modes, not a production benchmark claim.
+
+### Simulated Warehouse Scaling (`05_leanness_and_scaling_lab.ipynb`)
+
+![Context token scaling from 4 to 500 tables](images/10_leanness_token_scaling.png)
+
+Saved notebook outputs comparing full DDL dump against top-`k` retrieval as table count grows from `4` to `500`:
+
+| DB Tables | Raw DDL Tokens | Auto-Ontology Tokens | Token Savings (%) |
+| ---: | ---: | ---: | ---: |
+| 4 | 136 | 136 | 0.0% |
+| 25 | 850 | 280 | 67.1% |
+| 50 | 1,700 | 281 | 83.5% |
+| 100 | 3,400 | 284 | 91.6% |
+| 250 | 8,500 | 291 | 96.6% |
+| 500 | 17,000 | 304 | 98.2% |
+
+Saved early-exit measurement for an out-of-domain question (`"employee pto balance"`): `check_answerable()` rejected in **`0.214 ms`** with `coverage: 0.0` and `missing_concepts: ["employee", "pto", "balance"]`, avoiding any downstream agent loop.
 
 ---
 
-## 8. Simple Function Cheat Sheet (Inside [`ontology_engine.py`](ontology_engine.py))
+## 6. Quickstart & Verification
 
-You don't need to learn giant OOP classes to play with this! Just import these 5 simple functions:
-1. `scan_database(conn, query_history)` — Builds the ontology, hides PII, proves joins.
-2. `find_hidden_links(ont)` — Lists all discovered table-to-table joins.
-3. `can_we_answer(question, ont, conn)` — Pre-flight gate (`True`/`False` + missing concepts).
-4. `ask_bot(question, ont, conn)` — Runs the ReAct detective + 4 guardrails.
-5. `show_card(title, human_summary, json_payload, insight)` — Prints Human + JSON + Insight!
-
----
-
-## 9. Files & 60-Second Playbook
-
-### Notebooks (Start Top-to-Bottom)
-- [`tutorial.ipynb`](tutorial.ipynb) — **Start here (3 min):** Standalone basics + practice sandbox.
-- [`01_semantic_compiler_lab.ipynb`](01_semantic_compiler_lab.ipynb) — **4 min:** PII shield, term families, semantic FKs, YAML & graph.
-- [`02_react_sql_guardrails.ipynb`](02_react_sql_guardrails.ipynb) — **4 min:** Self-healing ReAct loop, fanout & number traps.
-- [`03_mcp_answerability_engine.ipynb`](03_mcp_answerability_engine.ipynb) — **3 min:** Readiness check, entity-coverage bar chart & MCP tools.
-- [`04_benchmark_raw_vs_ontology.ipynb`](04_benchmark_raw_vs_ontology.ipynb) — **3 min:** 20-question accuracy & token comparison.
-- [`05_leanness_and_scaling_lab.ipynb`](05_leanness_and_scaling_lab.ipynb) — **3 min:** 4-to-500 table token scaling & `< 1 ms` pre-flight leanness.
-
-### Quick Commands
 ```bash
-# Run the MCP smoke test
+# Verify MCP tool registration and end-to-end read-only execution
 python mcp_server.py --check
 
-# Re-run any notebook end-to-end
-python -m jupyter nbconvert --to notebook --execute --inplace tutorial.ipynb
+# Launch the stdio MCP server
+python mcp_server.py
+
+# Re-execute any notebook in place
+python -m jupyter nbconvert --to notebook --execute --inplace 04_benchmark_raw_vs_ontology.ipynb
 ```
 
-### How to Customize Anything
-- **Update Markdown:** Double-click any `### Step N:` cell in Jupyter to add notes or flowcharts.
-- **Update Python (`ontology_engine.py` / `mcp_server.py`):** Add column shortcuts to `ABBREVIATIONS` or new MCP `@mcp.tool()` functions, then run `python mcp_server.py --check`.
-- **Update Images:** Re-run `04` or `05` to regenerate charts (`images/05_*.png`, `images/10_*.png`), or update any illustration in `images/`.
-- **Create Your Own Side Project:** Duplicate `tutorial.ipynb`, point Step 1 at your own SQLite/CSV data, and run!
+Verified `python mcp_server.py --check` response:
+- `Readiness`: `ready: true`, `has_compiled_ontology: true`, `can_execute_sql: true`, `term_count: 4`
+- `Answerable` (`"What is net revenue for active customers?"`): `answerable: true`, `coverage: 1.0`, `pii_blocked: []`
+- `Ask`: `status: "ANSWERED"`, `rows: [{"net_revenue_usd": 1500.0}]`, `trace` records `retrieve` → `submit` (`ACCEPTED`, 1 row)
+
+### Known Limits
+- **SQLite & regex parsing:** Catalog inspection uses `PRAGMA` statements and regex-based table/column/join checks (`validate_sql_against_catalog`, `check_fanout_risk`) rather than a dialect-aware SQL AST parser (e.g., `sqlglot`). CTEs, aliases, and subqueries are not deeply parsed.
+- **No built-in LLM client:** `ReActSqlAgent` does not call an external model API; callers inject `sql_candidates` or rely on the deterministic `_synthesize_sql` composer.
+- **Single-process demo state:** `mcp_server.py` initializes an in-memory SQLite database via `build_demo_service()` for local verification.
